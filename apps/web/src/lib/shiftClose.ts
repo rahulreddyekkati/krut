@@ -1,3 +1,4 @@
+import { closeOpenBreaks, finalizeShiftHours } from "@/lib/breaks";
 import { localShiftEndToUTC, toLocalDateStr } from "@/lib/timezone";
 
 // Fallback only — every store should carry its own timezone (Store.timezone).
@@ -11,6 +12,7 @@ export interface ClosableAssignment {
     customStartTimeStr?: string | null;
     customEndTimeStr?: string | null;
     job: { startTimeStr: string; endTimeStr: string; store?: { timezone?: string | null } | null };
+    breakOverrideMinutes?: number | null;
     breaks: { id: string; startTime: Date }[];
 }
 
@@ -39,41 +41,22 @@ export function scheduledShiftEnd(a: ClosableAssignment): Date {
 
 /**
  * Clocks a shift out at `at` inside an existing transaction: closes any open break,
- * stamps clockOut + workedHours (breaks subtracted), and moves the shift and its job to
- * RECAP_PENDING. Shared by the auto-clockout cron and account deactivation so both
- * compute hours the same way.
+ * stamps clockOut + workedHours (break rule and any admin override applied, see breaks.ts),
+ * and moves the shift and its job to RECAP_PENDING. Shared by the auto-clockout cron and
+ * account deactivation so both compute hours the same way.
  */
 export async function closeOutAssignment(tx: any, a: ClosableAssignment, at: Date): Promise<number> {
-    let extraBreakMins = 0;
-    for (const br of a.breaks) {
-        const mins = Math.max(0, (at.getTime() - new Date(br.startTime).getTime()) / 60000);
-        await tx.break.update({
-            where: { id: br.id },
-            data: { endTime: at, durationMins: mins }
-        });
-        extraBreakMins += mins;
-    }
-
-    if (extraBreakMins > 0) {
-        await tx.jobAssignment.update({
-            where: { id: a.id },
-            data: { breakTimeMinutes: { increment: extraBreakMins } }
-        });
-    }
-
-    // Re-read breakTimeMinutes after the increment
-    const fresh = await tx.jobAssignment.findUnique({
-        where: { id: a.id },
-        select: { breakTimeMinutes: true }
+    await closeOpenBreaks(tx, a.id, at);
+    const { workedHours, breakTimeMinutes } = await finalizeShiftHours(tx, {
+        id: a.id,
+        clockIn: a.clockIn!,
+        clockOut: at,
+        breakOverrideMinutes: a.breakOverrideMinutes,
     });
-
-    const grossMins = (at.getTime() - a.clockIn!.getTime()) / 60000;
-    const breakMins = fresh?.breakTimeMinutes ?? 0;
-    const workedHours = parseFloat(Math.max(0, (grossMins - breakMins) / 60).toFixed(2));
 
     await tx.jobAssignment.update({
         where: { id: a.id },
-        data: { clockOut: at, workedHours, status: "RECAP_PENDING" }
+        data: { clockOut: at, workedHours, breakTimeMinutes, status: "RECAP_PENDING" }
     });
 
     await tx.job.update({

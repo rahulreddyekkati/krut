@@ -6,6 +6,7 @@ import { getLocalDayBoundsUTC, localShiftEndToUTC, toLocalDateStr, toUTCLocalDat
 import { toZonedTime } from "date-fns-tz";
 import { sendPushToUser } from "@/lib/notifications";
 import { jobBrandDefault } from "@/lib/brand";
+import { closeOpenBreaks, finalizeShiftHours } from "@/lib/breaks";
 
 export async function GET(request: NextRequest) {
     try {
@@ -142,30 +143,18 @@ export async function GET(request: NextRequest) {
                     finalClockOut = new Date(activeAssignment.clockIn.getTime() + shiftDurationMins * 60 * 1000);
                 }
 
-                // Close any in-progress break before computing worked hours
-                const activeBreak = await prisma.break.findFirst({
-                    where: { assignmentId: activeAssignment.id, endTime: null }
+                // Close every open break at the clock-out, then apply the break rule.
+                await closeOpenBreaks(prisma, activeAssignment.id, finalClockOut);
+                const { workedHours, breakTimeMinutes } = await finalizeShiftHours(prisma, {
+                    id: activeAssignment.id,
+                    clockIn: activeAssignment.clockIn,
+                    clockOut: finalClockOut,
+                    breakOverrideMinutes: activeAssignment.breakOverrideMinutes,
                 });
-                let extraBreakMins = 0;
-                if (activeBreak) {
-                    extraBreakMins = (finalClockOut.getTime() - activeBreak.startTime.getTime()) / 60000;
-                    await prisma.break.update({
-                        where: { id: activeBreak.id },
-                        data: { endTime: finalClockOut, durationMins: extraBreakMins }
-                    });
-                    await prisma.jobAssignment.update({
-                        where: { id: activeAssignment.id },
-                        data: { breakTimeMinutes: { increment: extraBreakMins } }
-                    });
-                }
-
-                const diffMinutes = (finalClockOut.getTime() - activeAssignment.clockIn.getTime()) / (1000 * 60);
-                const totalBreakMins = (activeAssignment.breakTimeMinutes || 0) + extraBreakMins;
-                const workedHours = parseFloat(Math.max(0, (diffMinutes - totalBreakMins) / 60).toFixed(2));
 
                 activeAssignment = await prisma.jobAssignment.update({
                     where: { id: activeAssignment.id },
-                    data: { clockOut: finalClockOut, workedHours, status: "RECAP_PENDING" } as any,
+                    data: { clockOut: finalClockOut, workedHours, breakTimeMinutes, status: "RECAP_PENDING" } as any,
                     include: {
                         job: { include: { store: { select: { name: true, address: true, latitude: true, longitude: true, radius: true, chain: true, timezone: true } } } }
                     }
@@ -335,8 +324,9 @@ export async function POST(request: NextRequest) {
                             jobId: assignment.jobId,
                             date: todayUTCMidnight,
                             isRecurring: false,
-                            breakTimeMinutes: assignment.breakTimeMinutes,
-                            brandAllocation: assignment.brandAllocation ?? await jobBrandDefault(prisma, assignment.jobId)
+                            brandAllocation: assignment.brandAllocation ?? await jobBrandDefault(prisma, assignment.jobId),
+                            // Copied from the template, never the session — this runs as the worker.
+                            assignedById: assignment.assignedById
                         }
                     });
                     targetAssignmentId = newInstance.id;
@@ -390,31 +380,18 @@ export async function POST(request: NextRequest) {
                     throw new AppError("Already clocked out", 409);
                 }
 
-                // Close any in-progress break so break time is fully counted
-                const activeBreak = await tx.break.findFirst({
-                    where: { assignmentId, endTime: null }
+                // Close every open break at the clock-out, then apply the break rule.
+                await closeOpenBreaks(tx, assignmentId, clockOutTime);
+                const { workedHours, breakTimeMinutes } = await finalizeShiftHours(tx, {
+                    id: assignmentId,
+                    clockIn: assignment.clockIn!,
+                    clockOut: clockOutTime,
+                    breakOverrideMinutes: assignment.breakOverrideMinutes,
                 });
-                if (activeBreak) {
-                    const breakMins = (clockOutTime.getTime() - activeBreak.startTime.getTime()) / 60000;
-                    await tx.break.update({
-                        where: { id: activeBreak.id },
-                        data: { endTime: clockOutTime, durationMins: breakMins }
-                    });
-                    await tx.jobAssignment.update({
-                        where: { id: assignmentId },
-                        data: { breakTimeMinutes: { increment: breakMins } }
-                    });
-                }
-
-                // Re-fetch to get accurate breakTimeMinutes (including any just-closed break)
-                const fresh = await tx.jobAssignment.findUnique({ where: { id: assignmentId } });
-                const grossMinutes = (clockOutTime.getTime() - assignment.clockIn!.getTime()) / 60000;
-                const breakMinutes = fresh?.breakTimeMinutes ?? 0;
-                const workedHours = parseFloat(Math.max(0, (grossMinutes - breakMinutes) / 60).toFixed(2));
 
                 await tx.jobAssignment.update({
                     where: { id: assignmentId },
-                    data: { workedHours }
+                    data: { workedHours, breakTimeMinutes }
                 });
 
                 await tx.job.update({
@@ -459,6 +436,10 @@ export async function POST(request: NextRequest) {
         }
 
         if (action === "BREAK_END") {
+            // Clock-out already closed every open break; a late geofence event can't add more.
+            if (!assignment.clockIn || assignment.clockOut) {
+                throw new AppError("Must be clocked in to end a break", 400);
+            }
             const activeBreak = await prisma.break.findFirst({
                 where: { assignmentId, endTime: null }
             });
@@ -466,16 +447,15 @@ export async function POST(request: NextRequest) {
                 return NextResponse.json({ error: "No active break" }, { status: 409 });
             }
             const durationMins = (now.getTime() - activeBreak.startTime.getTime()) / 60000;
-            await prisma.$transaction([
-                prisma.break.update({
-                    where: { id: activeBreak.id },
-                    data: { endTime: now, durationMins }
-                }),
-                prisma.jobAssignment.update({
-                    where: { id: assignmentId },
-                    data: { breakTimeMinutes: { increment: durationMins } }
-                })
-            ]);
+            await prisma.break.update({
+                where: { id: activeBreak.id },
+                data: { endTime: now, durationMins }
+            });
+            // Refresh the display cache with the deduction so far (shift still running).
+            const { breakTimeMinutes } = await finalizeShiftHours(prisma, {
+                id: assignmentId, clockIn: assignment.clockIn, clockOut: now, breakOverrideMinutes: assignment.breakOverrideMinutes,
+            });
+            await prisma.jobAssignment.update({ where: { id: assignmentId }, data: { breakTimeMinutes } });
             return NextResponse.json({ success: true, durationMins });
         }
 

@@ -7,6 +7,17 @@ import PrintButton from "./PrintButton";
 import { computeAssignedHours, computeWorkedHours, computeBonus, hasWithheldHours, buildDateMarkerRange, buildCycleAssignmentWhere, assignmentBelongsToCyclePreciseCheck } from "@/lib/payroll";
 import { resolveStoreTimezone, localTimeToUTC } from "@/lib/timezone";
 import { buildRateResolver, getWorkerRate } from "@/lib/payRate";
+import { isCanonicalCycle } from "@/lib/cycles";
+import {
+    getCycleLockInfo,
+    groupAdjustmentsForDisplay,
+    storedSummary,
+    sumAdjustments,
+    cycleLabel,
+    fmtInstantDay,
+    ADJ_TYPE_LABEL,
+} from "@/lib/payrollLock";
+import { COMPANY_TZ } from "@/lib/timezone";
 
 export default async function UserPayrollDetailsPage(props: {
     params: Promise<{ id: string }>,
@@ -46,7 +57,8 @@ export default async function UserPayrollDetailsPage(props: {
                     job: {
                         include: { store: { include: { market: true } } }
                     },
-                    recap: { omit: { receiptUrl: true } }
+                    recap: { omit: { receiptUrl: true } },
+                    breaks: { select: { startTime: true, endTime: true } }
                 },
                 orderBy: { date: "asc" }
             }
@@ -74,6 +86,15 @@ export default async function UserPayrollDetailsPage(props: {
     // Batched once for this report, not per-shift — see payRate.ts.
     const rateHistoryMap = await buildRateResolver([id]);
 
+    // Locked cycle → frozen snapshot. Open cycle → live values (every incomplete-recap shift
+    // withheld) plus prior-period adjustments carried in. See apps/web/src/lib/payrollLock.ts.
+    const cycle = { start: startDate, end: endDate };
+    const lock = isCanonicalCycle(startDate, endDate) ? (await getCycleLockInfo([id], cycle)).get(id) : undefined;
+    const withholdOpts = lock?.status === "OPEN" ? { withholdIncomplete: true } : undefined;
+    const snapshot = lock?.status === "LOCKED"
+        ? new Map(lock.payment!.lines.filter((l) => l.kind === "CURRENT").map((l) => [l.assignmentId, l]))
+        : null;
+
     // This runs server-side, where the JS runtime's default timezone (UTC on Vercel) is
     // not the store's actual local time — must pass timeZone explicitly, same as every
     // other timestamp display in this app. Each shift is shown in its own store's zone:
@@ -84,20 +105,27 @@ export default async function UserPayrollDetailsPage(props: {
     const formatBreak = (mins: number) =>
         mins > 0 ? `${Math.round(mins)} min` : "--";
 
-    const shiftRows = relevantAssignments.map((assignment: any) => {
-        const workedH = computeWorkedHours(assignment);
+    // A locked report shows exactly the shifts that were frozen into it; a shift added to
+    // the cycle afterwards is paid as an adjustment in a later cycle instead.
+    const reportAssignments = snapshot
+        ? relevantAssignments.filter((a: any) => snapshot.has(a.id))
+        : relevantAssignments;
+
+    const shiftRows = reportAssignments.map((assignment: any) => {
+        const frozen = snapshot?.get(assignment.id);
+        const workedH = frozen ? frozen.hours : computeWorkedHours(assignment, withholdOpts);
         // Reimbursement only counts once the recap is approved — a submitted-but-unreviewed
         // (or rejected) amount isn't confirmed yet and shouldn't show up as real pay.
         const recapStatus = assignment.recap?.status;
         const rawReimb = assignment.recap?.reimbursement || 0;
-        const reimb = recapStatus === "APPROVED" ? rawReimb : 0;
-        const reimbPendingApproval = recapStatus && recapStatus !== "APPROVED" && rawReimb > 0;
-        const hoursPending = hasWithheldHours(assignment);
-        const bonus = computeBonus(assignment);
+        const reimb = frozen ? frozen.reimbursement : recapStatus === "APPROVED" ? rawReimb : 0;
+        const reimbPendingApproval = !frozen && recapStatus && recapStatus !== "APPROVED" && rawReimb > 0;
+        const hoursPending = !frozen && hasWithheldHours(assignment, withholdOpts);
+        const bonus = frozen ? frozen.bonus : computeBonus(assignment);
         // Price this shift at the rate in effect on its own date, not always today's
         // current rate — see apps/web/src/lib/payRate.ts.
-        const rate = getWorkerRate(rateHistoryMap, id, assignment.date, hourlyWage);
-        const shiftPay = workedH * rate;
+        const rate = frozen ? frozen.rate : getWorkerRate(rateHistoryMap, id, assignment.date, hourlyWage);
+        const shiftPay = frozen ? frozen.wage : workedH * rate;
         const totalPay = shiftPay + reimb + bonus;
         // Everything except reimbursement — wages and bonus are taxable, reimbursement isn't.
         const taxablePay = shiftPay + bonus;
@@ -131,9 +159,31 @@ export default async function UserPayrollDetailsPage(props: {
         };
     });
 
-    const totalCyclePay = totalWage + totalReimb + totalBonus;
+    const adjustments = lock ? groupAdjustmentsForDisplay(lock.adjustments) : [];
+    let adjWage = 0, adjReimb = 0;
+    let totalCyclePay = totalWage + totalReimb + totalBonus;
     // Everything except reimbursement — wages and bonus are taxable, reimbursement isn't.
-    const totalTaxablePay = totalCyclePay - totalReimb;
+    let totalTaxablePay = totalCyclePay - totalReimb;
+    if (lock?.status === "LOCKED") {
+        const s = storedSummary(lock.payment!);
+        ({ adjWage, adjReimb } = s);
+        totalCyclePay = s.totalPay;
+        totalTaxablePay = s.taxablePay;
+    } else if (lock && lock.adjustments.length > 0) {
+        const adj = sumAdjustments(lock.adjustments);
+        adjWage = adj.wage;
+        adjReimb = adj.reimb;
+        totalCyclePay += adjWage + adjReimb;
+        totalTaxablePay += adjWage;
+    }
+
+    const fmtDay = (day: string) => {
+        const [y, m, d] = day.split("-").map(Number);
+        return `${m}/${d}/${y}`;
+    };
+    const fmtMoney = (n: number) => `${n < 0 ? "−" : ""}$${Math.abs(n).toFixed(2)}`;
+    const fmtStamp = (dt: Date) =>
+        new Date(dt).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZone: COMPANY_TZ });
 
     return (
         <div className="report-page" style={{ backgroundColor: "white", minHeight: "100vh", padding: "2rem" }}>
@@ -173,6 +223,17 @@ export default async function UserPayrollDetailsPage(props: {
                     <p style={{ color: "#6b7280", fontStyle: "italic", fontSize: "0.875rem" }}>
                         Pay Cycle: {startDate} to {endDate}
                     </p>
+                    {lock?.status === "LOCKED" && (
+                        <p style={{ marginTop: "0.75rem", padding: "0.625rem 0.875rem", background: "#eef2ff", border: "1px solid #c7d2fe", borderRadius: "6px", color: "#3730a3", fontSize: "0.875rem" }}>
+                            🔒 {cycleLabel(cycle)} locked on {fmtStamp(lock.payment!.lockedAt ?? lock.payment!.createdAt)} (paid {fmtStamp(lock.payment!.paidAt)}).
+                            This report is a fixed snapshot; later changes are carried into the next pay cycle as adjustments.
+                        </p>
+                    )}
+                    {lock?.status === "LEGACY_PAID" && (
+                        <p style={{ marginTop: "0.75rem", padding: "0.625rem 0.875rem", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: "6px", color: "#92400e", fontSize: "0.875rem" }}>
+                            Marked paid on {fmtStamp(lock.payment!.paidAt)} for {fmtMoney(lock.payment!.amountPaid)}, before pay snapshots existed. Values below are live.
+                        </p>
+                    )}
                 </div>
 
                 {/* Employee Information Section */}
@@ -230,8 +291,12 @@ export default async function UserPayrollDetailsPage(props: {
                                 <td style={{ padding: "0.875rem 1rem", textAlign: "right", fontWeight: 700 }}>${hourlyWage.toFixed(2)}/hr</td>
                             </tr>
                             <tr style={{ borderBottom: "1px solid #e5e7eb", backgroundColor: "#f9fafb" }}>
-                                <td style={{ padding: "0.875rem 1rem" }}>Reimbursement</td>
+                                <td style={{ padding: "0.875rem 1rem" }}>Current Reimbursements</td>
                                 <td style={{ padding: "0.875rem 1rem", textAlign: "right", fontWeight: 700 }}>${totalReimb.toFixed(2)}</td>
+                            </tr>
+                            <tr style={{ borderBottom: "1px solid #e5e7eb", backgroundColor: "#f9fafb" }}>
+                                <td style={{ padding: "0.875rem 1rem" }}>Prior-Period Reimbursements</td>
+                                <td style={{ padding: "0.875rem 1rem", textAlign: "right", fontWeight: 700 }}>{fmtMoney(adjReimb)}</td>
                             </tr>
                             <tr style={{ borderBottom: "1px solid #e5e7eb" }}>
                                 <td style={{ padding: "0.875rem 1rem" }}>Bonus</td>
@@ -241,24 +306,77 @@ export default async function UserPayrollDetailsPage(props: {
                                 {/* Not simply Hours * Rate — each shift below is priced at whatever rate
                                     was in effect on its own date, so this can differ from that flat math
                                     if the rate changed mid-cycle. See the per-shift Rate/hr column below. */}
-                                <td style={{ padding: "0.875rem 1rem" }}>Total Wage</td>
+                                <td style={{ padding: "0.875rem 1rem" }}>Current Cycle Wages</td>
                                 <td style={{ padding: "0.875rem 1rem", textAlign: "right", fontWeight: 700 }}>${totalWage.toFixed(2)}</td>
+                            </tr>
+                            <tr style={{ borderBottom: "1px solid #e5e7eb" }}>
+                                <td style={{ padding: "0.875rem 1rem" }}>Prior-Period Wage Adjustments</td>
+                                <td style={{ padding: "0.875rem 1rem", textAlign: "right", fontWeight: 700 }}>{fmtMoney(adjWage)}</td>
                             </tr>
                             <tr style={{ backgroundColor: "#e8f5e9", color: "#2e7d32", fontWeight: 800, fontSize: "1.1rem" }}>
                                 <td style={{ padding: "1rem" }}>TOTAL PAY FOR CYCLE</td>
                                 <td style={{ padding: "1rem", textAlign: "right" }}>
-                                {user.role === "WORKER" ? `$${totalCyclePay.toFixed(2)}` : 'N/A'}
+                                {user.role === "WORKER" ? fmtMoney(totalCyclePay) : 'N/A'}
                             </td>
                             </tr>
                             <tr style={{ borderBottom: "1px solid #e5e7eb" }} title="Pay for Cycle minus Reimbursement — what should be reported as taxable income">
-                                <td style={{ padding: "0.875rem 1rem" }}>Taxable Pay (excludes Reimbursement)</td>
+                                <td style={{ padding: "0.875rem 1rem" }}>Taxable Pay (wages + bonus + wage adjustments, excludes all reimbursements)</td>
                                 <td style={{ padding: "0.875rem 1rem", textAlign: "right", fontWeight: 700 }}>
-                                {user.role === "WORKER" ? `$${totalTaxablePay.toFixed(2)}` : 'N/A'}
+                                {user.role === "WORKER" ? fmtMoney(totalTaxablePay) : 'N/A'}
                             </td>
                             </tr>
                         </tbody>
                     </table>
                 </div>
+
+                {/* Prior-Period Adjustments: changes to already-paid cycles, carried into this one */}
+                {adjustments.length > 0 && (
+                    <div style={{ marginBottom: "2.5rem" }}>
+                        <h2 style={{ fontSize: "1.5rem", fontWeight: 600, color: "#1f2937", marginBottom: "0.25rem" }}>
+                            Prior-Period Adjustments
+                        </h2>
+                        <p style={{ color: "#6b7280", fontSize: "0.875rem", marginBottom: "1rem" }}>
+                            {lock?.status === "LOCKED"
+                                ? "Changes to earlier, already-paid cycles that were paid in this cycle."
+                                : "Changes to earlier, already-paid cycles. They are paid in this cycle and frozen when it is marked paid."}
+                        </p>
+                        <table className="shift-breakdown" style={{ width: "100%", borderCollapse: "collapse", textAlign: "left" }}>
+                            <thead style={{ background: "#f9fafb", borderBottom: "2px solid #e5e7eb" }}>
+                                <tr>
+                                    <th style={{ padding: "0.75rem", fontSize: "0.8rem", fontWeight: 600 }}>Shift Date</th>
+                                    <th style={{ padding: "0.75rem", fontSize: "0.8rem", fontWeight: 600 }}>Original Cycle</th>
+                                    <th style={{ padding: "0.75rem", fontSize: "0.8rem", fontWeight: 600 }}>Type / Reason</th>
+                                    <th style={{ padding: "0.75rem", fontSize: "0.8rem", fontWeight: 600, textAlign: "right" }}>Hours</th>
+                                    <th style={{ padding: "0.75rem", fontSize: "0.8rem", fontWeight: 600, textAlign: "right" }}>Old Rate</th>
+                                    <th style={{ padding: "0.75rem", fontSize: "0.8rem", fontWeight: 600, textAlign: "right" }}>New Rate</th>
+                                    <th style={{ padding: "0.75rem", fontSize: "0.8rem", fontWeight: 600, textAlign: "right" }}>Reimb.</th>
+                                    <th style={{ padding: "0.75rem", fontSize: "0.8rem", fontWeight: 600, textAlign: "right" }}>Amount</th>
+                                    <th style={{ padding: "0.75rem", fontSize: "0.8rem", fontWeight: 600 }}>Changed On</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {adjustments.map((a, i) => (
+                                    <tr key={i} style={{ borderBottom: "1px solid #e5e7eb", verticalAlign: "top" }}>
+                                        <td style={{ padding: "0.75rem" }}>
+                                            {fmtDay(a.shiftDate)}{a.shiftDateEnd !== a.shiftDate ? ` – ${fmtDay(a.shiftDateEnd)}` : ""}
+                                        </td>
+                                        <td style={{ padding: "0.75rem" }}>{cycleLabel({ start: a.sourcePeriodStart, end: a.sourcePeriodEnd })}</td>
+                                        <td style={{ padding: "0.75rem" }}>
+                                            <div style={{ fontWeight: 600 }}>{ADJ_TYPE_LABEL[a.adjType]}</div>
+                                            <div style={{ fontSize: "0.8rem", color: "#4b5563" }}>{a.reason}</div>
+                                        </td>
+                                        <td style={{ padding: "0.75rem", textAlign: "right" }}>{a.hours !== 0 ? a.hours.toFixed(2) : "--"}</td>
+                                        <td style={{ padding: "0.75rem", textAlign: "right" }}>{a.oldRate !== null ? `$${a.oldRate.toFixed(2)}` : "--"}</td>
+                                        <td style={{ padding: "0.75rem", textAlign: "right" }}>{a.hours !== 0 || a.oldRate !== null ? `$${a.rate.toFixed(2)}` : "--"}</td>
+                                        <td style={{ padding: "0.75rem", textAlign: "right" }}>{a.reimbursement !== 0 ? fmtMoney(a.reimbursement) : "--"}</td>
+                                        <td style={{ padding: "0.75rem", textAlign: "right", fontWeight: 600, color: a.amount < 0 ? "#b91c1c" : "#111827" }}>{fmtMoney(a.amount)}</td>
+                                        <td style={{ padding: "0.75rem" }}>{a.changedAt ? fmtInstantDay(new Date(a.changedAt)) : "--"}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
 
                 {/* Shift Breakdown Section (Always good to have the raw data below) */}
                 <div style={{ marginBottom: "2.5rem" }}>

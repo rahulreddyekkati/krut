@@ -231,10 +231,12 @@ export const recapSchema = z.object({
 export const manualRecapSchema = z.object({
     clockIn: z.string().datetime().optional(),
     clockOut: z.string().datetime().optional(),
-    breakTimeMinutes: z
-        .union([z.number(), z.string()])
+    // Admin break override in minutes (see lib/breaks.ts): replaces the computed deduction and
+    // is final — no allowance on top. Omit to use the shift's recorded breaks.
+    breakOverrideMinutes: z
+        .union([z.number(), z.string().trim().min(1)])
         .transform(Number)
-        .pipe(z.number().int().min(0))
+        .pipe(z.number().min(0))
         .optional(),
     rushLevel: z.string().optional(),
     customersSampled: z

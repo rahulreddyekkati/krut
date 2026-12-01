@@ -3,6 +3,8 @@ import prisma from "@/lib/prisma";
 import { requireAuth } from "@/lib/auth";
 import { handleApiError, AppError } from "@/lib/apiError";
 import { localTimeToUTC, toUTCLocalDateStr } from "@/lib/timezone";
+import { payrollNoticeForShift } from "@/lib/payrollLock";
+import { closeOpenBreaks, finalizeShiftHours } from "@/lib/breaks";
 
 // POST /api/admin/assignments/[id]/clock-out
 // Manual admin correction: records a clock-out for a worker who couldn't clock out via the
@@ -61,29 +63,17 @@ export async function POST(
         }
 
         const result = await prisma.$transaction(async (tx) => {
-            const activeBreak = await tx.break.findFirst({
-                where: { assignmentId, endTime: null }
+            await closeOpenBreaks(tx, assignmentId, clockOutTime);
+            const { workedHours, breakTimeMinutes } = await finalizeShiftHours(tx, {
+                id: assignmentId,
+                clockIn: assignment.clockIn!,
+                clockOut: clockOutTime,
+                breakOverrideMinutes: assignment.breakOverrideMinutes,
             });
-            if (activeBreak) {
-                const breakMins = (clockOutTime.getTime() - activeBreak.startTime.getTime()) / 60000;
-                await tx.break.update({
-                    where: { id: activeBreak.id },
-                    data: { endTime: clockOutTime, durationMins: breakMins }
-                });
-                await tx.jobAssignment.update({
-                    where: { id: assignmentId },
-                    data: { breakTimeMinutes: { increment: breakMins } }
-                });
-            }
-
-            const fresh = await tx.jobAssignment.findUnique({ where: { id: assignmentId } });
-            const grossMinutes = (clockOutTime.getTime() - assignment.clockIn!.getTime()) / 60000;
-            const breakMinutes = fresh?.breakTimeMinutes ?? 0;
-            const workedHours = parseFloat(Math.max(0, (grossMinutes - breakMinutes) / 60).toFixed(2));
 
             await tx.jobAssignment.update({
                 where: { id: assignmentId },
-                data: { clockOut: clockOutTime, status: "RECAP_PENDING", workedHours }
+                data: { clockOut: clockOutTime, status: "RECAP_PENDING", workedHours, breakTimeMinutes }
             });
 
             await tx.job.update({
@@ -102,7 +92,7 @@ export async function POST(
             return { clockOut: clockOutTime, workedHours };
         });
 
-        return NextResponse.json({ success: true, ...result });
+        return NextResponse.json({ success: true, ...result, payrollNotice: await payrollNoticeForShift(assignment.workerId, assignment.date) });
     } catch (error) {
         return handleApiError(error);
     }

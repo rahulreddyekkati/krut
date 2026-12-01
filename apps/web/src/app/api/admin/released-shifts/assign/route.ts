@@ -5,6 +5,7 @@ import { parseDateMarker } from "@/lib/timezone";
 import { getSession } from "@/lib/auth";
 import { sendPushToUser } from "@/lib/notifications";
 import { sendShiftAssignedEmail } from "@/lib/mailer";
+import { assignerId } from "@/lib/assignedBy";
 import { jobBrandDefault } from "@/lib/brand";
 
 export async function POST(request: NextRequest) {
@@ -48,6 +49,7 @@ export async function POST(request: NextRequest) {
                     jobId: openJobId,
                     workerId,
                     date: date ? parseDateMarker(date) : null,
+                    assignedById: assignerId(session.user),
                     brandAllocation: await jobBrandDefault(tx, openJobId)
                 }
             });

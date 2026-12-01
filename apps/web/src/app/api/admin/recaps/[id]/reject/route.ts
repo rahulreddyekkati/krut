@@ -3,6 +3,7 @@ import prisma from "@/lib/prisma";
 import { requireAuth } from "@/lib/auth";
 import { handleApiError, AppError } from "@/lib/apiError";
 import { sendPushToUser } from "@/lib/notifications";
+import { payrollNoticeForShift } from "@/lib/payrollLock";
 
 export async function POST(
     request: NextRequest,
@@ -92,7 +93,7 @@ export async function POST(
             `Your recap for ${storeName} on ${shiftDate} has been rejected. Please resubmit. Notes: ${managerNotes ?? "No notes provided."}`
         ).catch(() => {});
 
-        return NextResponse.json({ success: true, message: "Recap rejected" });
+        return NextResponse.json({ success: true, message: "Recap rejected", payrollNotice: await payrollNoticeForShift(assignment?.workerId, assignment?.date) });
     } catch (error) {
         return handleApiError(error);
     }

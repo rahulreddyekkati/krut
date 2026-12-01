@@ -11,6 +11,8 @@ import {
     computePayFiguresFromWage,
 } from "@/lib/payroll";
 import { buildRateResolver, getWorkerRate } from "@/lib/payRate";
+import { isCanonicalCycle } from "@/lib/cycles";
+import { getCycleLockInfo, storedSummary, sumAdjustments, type CycleLockInfo } from "@/lib/payrollLock";
 
 export default async function PrintAllPayrollPage(props: {
     searchParams: Promise<{ startDate?: string; endDate?: string; market?: string }>;
@@ -54,13 +56,19 @@ export default async function PrintAllPayrollPage(props: {
             market: { select: { name: true, timezone: true } },
             jobs: {
                 where: buildCycleAssignmentWhere(dateMarkerRange, paddedRealStart, paddedRealEnd),
-                include: { job: true, recap: { omit: { receiptUrl: true }, include: { skus: true } } } as any,
+                include: { job: true, recap: { omit: { receiptUrl: true }, include: { skus: true } }, breaks: { select: { startTime: true, endTime: true } } } as any,
             },
         },
     });
 
     // Batched once for the whole report, not per-user/per-shift — see payRate.ts.
     const rateHistoryMap = await buildRateResolver(users.map((u) => u.id));
+
+    // Locked cycle → frozen snapshot; open cycle → live + carried-in adjustments
+    // (apps/web/src/lib/payrollLock.ts). Same numbers as the Pay Reports table.
+    const lockInfo: Map<string, CycleLockInfo> = isCanonicalCycle(startDateStr, endDateStr)
+        ? await getCycleLockInfo(users.map((u) => u.id), { start: startDateStr, end: endDateStr })
+        : new Map();
 
     const rows = users
         .map((user) => {
@@ -72,20 +80,36 @@ export default async function PrintAllPayrollPage(props: {
             );
 
             const wage = user.hourlyWage || 0;
+            const lock = lockInfo.get(user.id);
             const totals = accumulatePayrollTotals(
                 relevantAssignments,
-                (a) => getWorkerRate(rateHistoryMap, user.id, a.date, wage)
+                (a) => getWorkerRate(rateHistoryMap, user.id, a.date, wage),
+                lock?.status === "OPEN" ? { withholdIncomplete: true } : undefined
             );
-            const { payForCycle, taxablePay } = computePayFiguresFromWage(totals);
+            let { payForCycle, taxablePay } = computePayFiguresFromWage(totals);
+            let worked = totals.totalWorkedHours;
+            let reimb = totals.totalReimbursements;
+            if (lock?.status === "LOCKED") {
+                const s = storedSummary(lock.payment!);
+                payForCycle = s.totalPay;
+                taxablePay = s.taxablePay;
+                worked = s.currentHours;
+                reimb = s.currentReimb + s.adjReimb;
+            } else if (lock?.status === "OPEN" && lock.adjustments.length > 0) {
+                const adj = sumAdjustments(lock.adjustments);
+                payForCycle += adj.wage + adj.reimb;
+                taxablePay += adj.wage;
+                reimb += adj.reimb;
+            }
 
             return {
                 name: user.name || user.email,
                 role: user.role,
                 location: user.market?.name || "N/A",
                 payHr: wage,
-                worked: parseFloat(totals.totalWorkedHours.toFixed(2)),
+                worked: parseFloat(worked.toFixed(2)),
                 assigned: parseFloat(Math.max(0, totals.totalAssignedHours).toFixed(2)),
-                reimb: parseFloat(totals.totalReimbursements.toFixed(2)),
+                reimb: parseFloat(reimb.toFixed(2)),
                 bottles: totals.totalBottlesSold,
                 pay: user.role === "WORKER" ? parseFloat(payForCycle.toFixed(2)) : null,
                 taxablePay: user.role === "WORKER" ? parseFloat(taxablePay.toFixed(2)) : null,

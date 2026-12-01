@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
+import { closeOpenBreaks, finalizeShiftHours } from "@/lib/breaks";
 
 export async function POST(
     request: NextRequest,
@@ -31,25 +32,6 @@ export async function POST(
                 throw new Error("ALREADY_CLOCKED_OUT");
             }
 
-            // Close any in-progress break so break time is fully accounted for
-            const activeBreak = await tx.break.findFirst({
-                where: {
-                    assignment: { jobId, workerId: session.user.id },
-                    endTime: null,
-                }
-            });
-            if (activeBreak) {
-                const breakMins = (clockOutTime.getTime() - activeBreak.startTime.getTime()) / 60000;
-                await tx.break.update({
-                    where: { id: activeBreak.id },
-                    data: { endTime: clockOutTime, durationMins: breakMins }
-                });
-                await tx.jobAssignment.update({
-                    where: { id: activeBreak.assignmentId },
-                    data: { breakTimeMinutes: { increment: breakMins } }
-                });
-            }
-
             const assignment = await tx.jobAssignment.findFirst({
                 where: { jobId, workerId: session.user.id, clockOut: clockOutTime }
             });
@@ -58,13 +40,18 @@ export async function POST(
                 throw new Error("ASSIGNMENT_NOT_FOUND");
             }
 
-            const grossMinutes = (clockOutTime.getTime() - assignment.clockIn.getTime()) / 60000;
-            const breakMinutes = assignment.breakTimeMinutes ?? 0;
-            const workedHours = parseFloat(Math.max(0, (grossMinutes - breakMinutes) / 60).toFixed(2));
+            // Close every open break on this shift at the clock-out, then apply the break rule.
+            await closeOpenBreaks(tx, assignment.id, clockOutTime);
+            const { workedHours, breakTimeMinutes } = await finalizeShiftHours(tx, {
+                id: assignment.id,
+                clockIn: assignment.clockIn,
+                clockOut: clockOutTime,
+                breakOverrideMinutes: assignment.breakOverrideMinutes,
+            });
 
             await tx.jobAssignment.update({
                 where: { id: assignment.id },
-                data: { workedHours }
+                data: { workedHours, breakTimeMinutes }
             });
             await tx.job.update({
                 where: { id: jobId },

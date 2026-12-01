@@ -95,13 +95,29 @@ export async function GET(request: NextRequest) {
                 orderBy: { createdAt: "desc" }
             });
 
+            // Who assigned each shift. No status filter, so a deactivated assigner still
+            // resolves; an id with no user row at all (hard-deleted) is reported as such
+            // rather than looking like a shift whose assigner was never recorded.
+            const assignerIds = [...new Set(
+                jobs.flatMap((job: any) => job.assignments.map((a: any) => a.assignedById)).filter(Boolean)
+            )] as string[];
+            const assigners = assignerIds.length === 0 ? [] : await prisma.user.findMany({
+                where: { id: { in: assignerIds } },
+                select: { id: true, name: true }
+            });
+            const assignerNames = new Map(assigners.map(u => [u.id, u.name]));
+            const assignedByName = (a: any): string | null => {
+                if (a.status === "AVAILABLE" || !a.assignedById) return null;
+                return assignerNames.get(a.assignedById)?.trim() || "Deleted user";
+            };
+
             const dayStart = dateParam ? new Date(`${dateParam}T00:00:00Z`) : null;
             const dayEnd   = dateParam ? new Date(`${dateParam}T23:59:59Z`) : null;
 
             const data = jobs.flatMap((job: any) => {
                 const allAssignments = job.assignments as any[];
 
-                if (upcomingSpecificDatesOnly) return upcomingRowsForJob(job, todayStr);
+                if (upcomingSpecificDatesOnly) return upcomingRowsForJob(job, todayStr, assignedByName);
 
                 // Jobs with no assignments at all are genuinely open — show as Unassigned
                 if (allAssignments.length === 0) return [unassignedRow(job)];
@@ -157,7 +173,7 @@ export async function GET(request: NextRequest) {
                     if (assignments.length === 0) return [];
                 }
 
-                return assignments.map((a: any) => assignmentRow(job, a));
+                return assignments.map((a: any) => assignmentRow(job, a, assignedByName));
             });
 
             return NextResponse.json({ data });

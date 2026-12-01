@@ -56,7 +56,8 @@ export async function GET(request: NextRequest) {
                 // to avoid changing already-verified totals.
                 job: { select: { bonus: true, market: { select: { name: true } }, store: { select: { chain: true } } } },
                 worker: { select: { hourlyWage: true, market: { select: { name: true, timezone: true } } } },
-                recap: { select: { status: true, reimbursement: true } }
+                recap: { select: { status: true, reimbursement: true } },
+                breaks: { select: { startTime: true, endTime: true } }
             } as any
         });
 

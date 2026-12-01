@@ -100,6 +100,8 @@ export default function AssignJobPage() {
             });
 
             if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                if (data.payrollNotice) alert(data.payrollNotice);
                 setShowAssignModal(false);
                 setSelectedJobId("");
                 setSelectedDays([]);

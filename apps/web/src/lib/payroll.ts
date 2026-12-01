@@ -15,12 +15,17 @@ import prisma from "@/lib/prisma";
 import { getCurrentCycleDates } from "@/lib/cycles";
 import { toUTCLocalDateStr } from "@/lib/timezone";
 import { getLocalDateStrNative } from "@/lib/recurringShifts";
+import { computeShiftWorkedHours, type BreakSpan } from "@/lib/breaks";
 
 export interface PayrollAssignmentLike {
     date: Date | string | null;
     clockIn: Date | string | null;
     clockOut: Date | string | null;
     breakTimeMinutes: number | null;
+    // Break rows + admin override, for the break rule in lib/breaks.ts. Optional so callers
+    // that don't load them fall back to the legacy breakTimeMinutes value.
+    breaks?: BreakSpan[] | null;
+    breakOverrideMinutes?: number | null;
     workedHours: number | null;
     bonus: number | null;
     customStartTimeStr: string | null;
@@ -78,9 +83,16 @@ export function hasIncompleteRecap(a: PayrollAssignmentLike): boolean {
     return !a.recap || a.recap.status === "REJECTED";
 }
 
-function rawWorkedHours(a: PayrollAssignmentLike): number {
+export function rawWorkedHours(a: PayrollAssignmentLike): number {
     if (typeof a.workedHours === "number") return a.workedHours;
     if (a.clockIn && a.clockOut) {
+        // Same break rule as clock-out (lib/breaks.ts) whenever there's something to apply it
+        // to. A row with no Break records and no override is legacy data (e.g. an old manual
+        // entry that only set breakTimeMinutes) — keep its old math so already-reported or
+        // already-paid figures don't shift.
+        if (a.breakOverrideMinutes != null || (a.breaks && a.breaks.length > 0)) {
+            return computeShiftWorkedHours({ clockIn: a.clockIn, clockOut: a.clockOut, breaks: a.breaks, breakOverrideMinutes: a.breakOverrideMinutes });
+        }
         const diffMins = (new Date(a.clockOut).getTime() - new Date(a.clockIn).getTime()) / 60000;
         const breakMins = a.breakTimeMinutes || 0;
         return Math.max(0, (diffMins - breakMins) / 60);
@@ -93,8 +105,22 @@ function rawWorkedHours(a: PayrollAssignmentLike): number {
 // shift (rawWorkedHours would be 0 regardless) or a past closed cycle — this is what should
 // drive UI "Recap needed" flags, never hasIncompleteRecap() alone (which is also true for
 // every not-yet-worked shift and would be noise there).
-export function hasWithheldHours(a: PayrollAssignmentLike): boolean {
-    return isInCurrentCycle(a) && hasIncompleteRecap(a) && rawWorkedHours(a) > 0;
+// Pay-report surfaces that know the cycle's lock state (apps/web/src/lib/payrollLock.ts)
+// pass `withholdIncomplete` explicitly: true for every unlocked cycle, not just the current
+// one. Otherwise a shift on the 15th with no recap would be paid in full once the 16th
+// arrives (the 1st–15th is no longer "current"), locked as paid, and then paid a second
+// time as a late-recap adjustment when the recap finally comes in. Callers that don't pass
+// it keep the old current-cycle-only behavior.
+export interface WithholdOpts {
+    withholdIncomplete?: boolean;
+}
+
+function shouldWithhold(a: PayrollAssignmentLike, opts?: WithholdOpts): boolean {
+    return opts?.withholdIncomplete ?? isInCurrentCycle(a);
+}
+
+export function hasWithheldHours(a: PayrollAssignmentLike, opts?: WithholdOpts): boolean {
+    return shouldWithhold(a, opts) && hasIncompleteRecap(a) && rawWorkedHours(a) > 0;
 }
 
 // Trust the stored workedHours (stamped once at clock-out) when present; otherwise fall
@@ -105,8 +131,8 @@ export function hasWithheldHours(a: PayrollAssignmentLike): boolean {
 // Worked hours (and the wages derived from them) are withheld the same way reimbursement
 // already is, but only for a shift in the currently-open cycle whose recap is incomplete —
 // see isInCurrentCycle/hasIncompleteRecap above for the exact rationale and boundaries.
-export function computeWorkedHours(a: PayrollAssignmentLike): number {
-    if (isInCurrentCycle(a) && hasIncompleteRecap(a)) return 0;
+export function computeWorkedHours(a: PayrollAssignmentLike, opts?: WithholdOpts): number {
+    if (shouldWithhold(a, opts) && hasIncompleteRecap(a)) return 0;
     return rawWorkedHours(a);
 }
 
@@ -144,7 +170,8 @@ export interface PayrollTotals {
 
 export function accumulatePayrollTotals(
     assignments: PayrollAssignmentLike[],
-    rateForAssignment?: (a: PayrollAssignmentLike) => number
+    rateForAssignment?: (a: PayrollAssignmentLike) => number,
+    opts?: WithholdOpts
 ): PayrollTotals {
     const totals: PayrollTotals = {
         totalAssignedHours: 0,
@@ -155,7 +182,7 @@ export function accumulatePayrollTotals(
         ...(rateForAssignment ? { totalWage: 0 } : {}),
     };
     for (const a of assignments) {
-        const workedHours = computeWorkedHours(a);
+        const workedHours = computeWorkedHours(a, opts);
         totals.totalAssignedHours += computeAssignedHours(a);
         totals.totalWorkedHours += workedHours;
         totals.totalBonus += computeBonus(a);

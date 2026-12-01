@@ -3,6 +3,7 @@ import prisma from "@/lib/prisma";
 import { requireAuth } from "@/lib/auth";
 import { handleApiError, AppError } from "@/lib/apiError";
 import { localTimeToUTC, toUTCLocalDateStr } from "@/lib/timezone";
+import { payrollNoticeForShift } from "@/lib/payrollLock";
 
 // POST /api/admin/assignments/[id]/clock-in
 // Manual admin correction: records a clock-in for a worker who couldn't clock in via the
@@ -63,7 +64,7 @@ export async function POST(
             data: { status: "IN_PROGRESS" }
         });
 
-        return NextResponse.json({ success: true, clockIn });
+        return NextResponse.json({ success: true, clockIn, payrollNotice: await payrollNoticeForShift(assignment.workerId, `${dateStr}T00:00:00.000Z`) });
     } catch (error) {
         return handleApiError(error);
     }

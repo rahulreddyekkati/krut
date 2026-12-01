@@ -5,6 +5,8 @@ import { AppError, handleApiError } from "@/lib/apiError";
 import { deactivateUser } from "@/lib/userDeactivation";
 import { resolveTimezone, toLocalDateStr, toUTCLocalDateStr } from "@/lib/timezone";
 import { resolveRateForDate } from "@/lib/payRate";
+import { payrollNoticeForRate } from "@/lib/payrollLock";
+import { closeOpenBreaks, finalizeShiftHours } from "@/lib/breaks";
 
 // GET /api/users/[id] - Get single user
 export async function GET(
@@ -202,7 +204,10 @@ export async function PATCH(
             return NextResponse.json({ ...user, status: "DEACTIVATED", deactivation: result });
         }
 
-        return NextResponse.json(user);
+        // A rate effective inside an already-paid cycle doesn't change that report; tell
+        // the admin where the difference will show up instead.
+        const payrollNotice = wageEffectiveFromDate ? await payrollNoticeForRate(id, wageEffectiveFromDate) : null;
+        return NextResponse.json(payrollNotice ? { ...user, payrollNotice } : user);
     } catch (error: any) {
         if (error instanceof AppError) return handleApiError(error);
         console.error("Update user error:", error);

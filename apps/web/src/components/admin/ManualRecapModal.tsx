@@ -34,7 +34,9 @@ export default function ManualRecapModal({
     // admin's own browser zone.
     const [clockIn, setClockIn] = useState(toStoreDatetimeLocal(row.clockIn, row.storeTimezone));
     const [clockOut, setClockOut] = useState(toStoreDatetimeLocal(row.clockOut, row.storeTimezone));
-    const [breakTimeMinutes, setBreakTimeMinutes] = useState("0");
+    // Blank = use the breaks recorded by the app (with the per-shift allowance). A number here
+    // is the admin's final break deduction for the shift.
+    const [breakOverrideMinutes, setBreakOverrideMinutes] = useState("");
     const [rushLevel, setRushLevel] = useState("");
     const [customersSampled, setCustomersSampled] = useState("0");
     const [receiptTotal, setReceiptTotal] = useState("0");
@@ -89,7 +91,7 @@ export default function ManualRecapModal({
                 body: JSON.stringify({
                     clockIn: clockIn ? fromStoreDatetimeLocal(clockIn, row.storeTimezone) : undefined,
                     clockOut: clockOut ? fromStoreDatetimeLocal(clockOut, row.storeTimezone) : undefined,
-                    breakTimeMinutes,
+                    breakOverrideMinutes: breakOverrideMinutes.trim() === "" ? undefined : breakOverrideMinutes,
                     rushLevel: rushLevel || undefined,
                     customersSampled,
                     receiptTotal,
@@ -100,6 +102,8 @@ export default function ManualRecapModal({
             });
 
             if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                if (data.payrollNotice) alert(data.payrollNotice);
                 onSaved();
                 onClose();
             } else {
@@ -140,8 +144,8 @@ export default function ManualRecapModal({
 
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem", marginBottom: "1rem" }}>
                     <div>
-                        <label style={labelStyle}>Break (minutes)</label>
-                        <input type="number" min={0} className="input" value={breakTimeMinutes} onChange={(e) => setBreakTimeMinutes(e.target.value)} />
+                        <label style={labelStyle}>Break to deduct (minutes)</label>
+                        <input type="number" min={0} className="input" placeholder="Use recorded breaks" value={breakOverrideMinutes} onChange={(e) => setBreakOverrideMinutes(e.target.value)} />
                     </div>
                     <div>
                         <label style={labelStyle}>Rush Level</label>

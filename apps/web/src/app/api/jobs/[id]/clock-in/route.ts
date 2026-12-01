@@ -135,8 +135,9 @@ export async function POST(
                         jobId: assignment.jobId,
                         date: todayUTCMidnight,
                         isRecurring: false,
-                        breakTimeMinutes: assignment.breakTimeMinutes,
-                        brandAllocation: assignment.brandAllocation ?? await jobBrandDefault(prisma, assignment.jobId)
+                        brandAllocation: assignment.brandAllocation ?? await jobBrandDefault(prisma, assignment.jobId),
+                        // Copied from the template, never the session — this runs as the worker.
+                        assignedById: assignment.assignedById
                     }
                 });
                 targetAssignmentId = newInstance.id;

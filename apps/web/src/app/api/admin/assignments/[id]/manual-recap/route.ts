@@ -3,6 +3,8 @@ import prisma from "@/lib/prisma";
 import { requireAuth } from "@/lib/auth";
 import { handleApiError, AppError } from "@/lib/apiError";
 import { validate, manualRecapSchema } from "@/lib/validate";
+import { payrollNoticeForShift } from "@/lib/payrollLock";
+import { closeOpenBreaks, finalizeShiftHours } from "@/lib/breaks";
 
 /**
  * POST /api/admin/assignments/[id]/manual-recap
@@ -27,7 +29,7 @@ export async function POST(
         const {
             clockIn: clockInRaw,
             clockOut: clockOutRaw,
-            breakTimeMinutes,
+            breakOverrideMinutes,
             rushLevel,
             customersSampled,
             receiptTotal,
@@ -73,13 +75,8 @@ export async function POST(
         // value" logic so a partial correction, e.g. clockOut only, still recomputes hours).
         const newClockIn = clockInRaw ? new Date(clockInRaw) : assignment.clockIn;
         const newClockOut = clockOutRaw ? new Date(clockOutRaw) : assignment.clockOut;
-        const newBreakMinutes = breakTimeMinutes !== undefined ? breakTimeMinutes : (assignment.breakTimeMinutes ?? 0);
-
-        let newWorkedHours = assignment.workedHours;
-        if (newClockIn && newClockOut) {
-            const grossMins = (newClockOut.getTime() - newClockIn.getTime()) / 60000;
-            newWorkedHours = parseFloat(Math.max(0, (grossMins - newBreakMinutes) / 60).toFixed(2));
-        }
+        // A break entered here is the admin's final figure; otherwise keep any earlier override.
+        const newBreakOverride = breakOverrideMinutes !== undefined ? breakOverrideMinutes : assignment.breakOverrideMinutes;
 
         // Build SKU rows the same way the worker's own submit-recap route does.
         const skuData: {
@@ -109,15 +106,25 @@ export async function POST(
             clockOut: assignment.clockOut,
             workedHours: assignment.workedHours,
             breakTimeMinutes: assignment.breakTimeMinutes,
+            breakOverrideMinutes: assignment.breakOverrideMinutes,
         };
+        let newWorkedHours = assignment.workedHours;
+        let newBreakCache = assignment.breakTimeMinutes;
 
         await prisma.$transaction(async (tx: any) => {
+            if (newClockIn && newClockOut) {
+                await closeOpenBreaks(tx, assignment.id, newClockOut);
+                ({ workedHours: newWorkedHours, breakTimeMinutes: newBreakCache } = await finalizeShiftHours(tx, {
+                    id: assignment.id, clockIn: newClockIn, clockOut: newClockOut, breakOverrideMinutes: newBreakOverride,
+                }));
+            }
             await tx.jobAssignment.update({
                 where: { id: assignment.id },
                 data: {
                     clockIn: newClockIn,
                     clockOut: newClockOut,
-                    breakTimeMinutes: newBreakMinutes,
+                    breakOverrideMinutes: newBreakOverride,
+                    breakTimeMinutes: newBreakCache,
                     workedHours: newWorkedHours,
                 },
             });
@@ -173,7 +180,8 @@ export async function POST(
                         clockIn: newClockIn,
                         clockOut: newClockOut,
                         workedHours: newWorkedHours,
-                        breakTimeMinutes: newBreakMinutes,
+                        breakOverrideMinutes: newBreakOverride,
+                        breakTimeMinutes: newBreakCache,
                         customersSampled,
                         skus: skuData,
                     }),
@@ -181,7 +189,7 @@ export async function POST(
             });
         });
 
-        return NextResponse.json({ success: true, message: "Recap entered — now pending review" });
+        return NextResponse.json({ success: true, message: "Recap entered — now pending review", payrollNotice: await payrollNoticeForShift(assignment.workerId, assignment.date) });
     } catch (error) {
         return handleApiError(error);
     }

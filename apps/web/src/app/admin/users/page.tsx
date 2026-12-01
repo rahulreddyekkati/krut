@@ -474,7 +474,8 @@ export default function AdminUsersPage() {
             });
 
             if (res.ok) {
-                setSuccess("User updated successfully");
+                const data = await res.json().catch(() => ({}));
+                setSuccess(data.payrollNotice ? `User updated. ${data.payrollNotice}` : "User updated successfully");
                 setEditingUserId(null);
                 fetchUsers();
             } else {

@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import styles from "./reports.module.css";
 import Link from "next/link";
 import { isCanonicalCycle } from "@/lib/cycles";
+import { cycleHasEnded, cycleLabel } from "@/lib/payCycle";
 
 const getLastName = (fullName: string) => {
     const parts = fullName.trim().split(/\s+/);
@@ -12,6 +13,7 @@ const getLastName = (fullName: string) => {
 
 export interface PayrollPaymentInfo {
     paidAt: string;
+    lockedAt?: string | null;
     amountPaid: number;
     hoursPaid: number;
     periodStart: string;
@@ -30,6 +32,11 @@ interface PayrollMember {
     bottlesSold: number;
     payForCycle: number;
     taxablePay: number;
+    // Prior-period adjustments carried into this cycle (frozen when locked, live when open).
+    adjWage?: number;
+    adjReimb?: number;
+    adjCount?: number;
+    lockStatus?: "LOCKED" | "LEGACY_PAID" | "OPEN" | null;
     payment?: PayrollPaymentInfo | null;
     overlappingPayments?: PayrollPaymentInfo[];
 }
@@ -70,6 +77,9 @@ export default function PayrollTable({ data, isLoading, startDate, endDate, onPa
     const [saving, setSaving] = useState(false);
 
     const canonical = isCanonicalCycle(startDate, endDate);
+    // A cycle can only be locked once it's over (company time), so the last day's shifts and
+    // recaps are in before the numbers freeze.
+    const cycleOver = canonical && cycleHasEnded({ start: startDate, end: endDate });
 
     const sortedData = useMemo(() => {
         if (!sortDir || !data) return data;
@@ -92,9 +102,13 @@ export default function PayrollTable({ data, isLoading, startDate, endDate, onPa
     const paidTimes = new Set(paidWorkers.map(m => m.payment!.paidAt));
     const sharedPaidAt = paidTimes.size === 1 ? [...paidTimes][0] : null;
     const totalPaid = paidWorkers.reduce((sum, m) => sum + m.payment!.amountPaid, 0);
-    const changedSincePaid = paidWorkers.filter(m =>
+    // Locked cycles never drift. Only payments marked before snapshots existed can.
+    const changedSincePaid = paidWorkers.filter(m => m.lockStatus === "LEGACY_PAID" && (
         Math.abs(m.payment!.amountPaid - m.payForCycle) > 0.01 || Math.abs(m.payment!.hoursPaid - m.worked) > 0.01
-    );
+    ));
+    const lockTimes = new Set(paidWorkers.map(m => m.payment!.lockedAt).filter(Boolean) as string[]);
+    const sharedLockedAt = lockTimes.size === 1 ? [...lockTimes][0] : null;
+    const showAdjCol = (data || []).some(m => (m.adjCount ?? 0) > 0);
     const overlapping = workers.flatMap(m => m.overlappingPayments || []);
     const overlapPeriods = [...new Map(overlapping.map(p => [`${p.periodStart}|${p.periodEnd}`, p])).values()];
 
@@ -192,6 +206,9 @@ export default function PayrollTable({ data, isLoading, startDate, endDate, onPa
                     aria-label="Paid — all listed workers"
                     className={`${styles.paidToggle} ${allPaid ? styles.paidToggleOn : ""}`}
                     onClick={() => (allPaid ? openUnmark() : openMark())}
+                    disabled={!allPaid && !cycleOver}
+                    title={!allPaid && !cycleOver ? "This pay cycle hasn't ended yet. It can be marked paid once it's over." : undefined}
+                    style={!allPaid && !cycleOver ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
                 >
                     <span className={styles.paidKnob} />
                 </button>
@@ -204,9 +221,21 @@ export default function PayrollTable({ data, isLoading, startDate, endDate, onPa
                         </span>
                     ) : paidWorkers.length > 0 ? (
                         <span>{paidWorkers.length} of {workers.length} listed workers paid</span>
+                    ) : !cycleOver ? (
+                        <span className={styles.paidHint}>
+                            {cycleLabel({ start: startDate, end: endDate })} hasn't ended yet. It can be marked paid once it's over.
+                        </span>
                     ) : (
                         <span className={styles.paidHint}>
                             Applies to all {workers.length} worker{workers.length === 1 ? "" : "s"} listed below
+                        </span>
+                    )}
+                    {paidWorkers.length > 0 && (
+                        <span className={styles.paidHint}>
+                            🔒 {sharedLockedAt
+                                ? `${cycleLabel({ start: startDate, end: endDate })} locked on ${formatPaidAt(sharedLockedAt)}`
+                                : "Locked"}
+                            {" — "}totals are final; later changes carry into the next cycle as adjustments.
                         </span>
                     )}
                     {changedSincePaid.length > 0 && (
@@ -260,6 +289,9 @@ export default function PayrollTable({ data, isLoading, startDate, endDate, onPa
                         <th>ASSIGNED</th>
                         <th>REIMB.</th>
                         <th>BOTTLES SOLD</th>
+                        {showAdjCol && (
+                            <th title="Prior-period adjustments: changes to already-paid cycles carried into this one (wages + reimbursements)">PRIOR-PERIOD ADJ.</th>
+                        )}
                         <th>PAY FOR CYCLE</th>
                         <th title="Pay for Cycle minus Reimbursement — what should be reported as taxable income">TAXABLE PAY</th>
                         <th>ACTIONS</th>
@@ -283,6 +315,15 @@ export default function PayrollTable({ data, isLoading, startDate, endDate, onPa
                             <td>{member.assigned} hrs</td>
                             <td>${member.reimb.toFixed(2)}</td>
                             <td>{member.role === "WORKER" ? member.bottlesSold : "N/A"}</td>
+                            {showAdjCol && (
+                                <td title={member.adjCount ? `${member.adjCount} adjustment line${member.adjCount === 1 ? "" : "s"} — see the worker's report` : undefined}>
+                                    {member.adjCount
+                                        ? <span style={{ color: (member.adjWage ?? 0) + (member.adjReimb ?? 0) < 0 ? "#b91c1c" : undefined }}>
+                                            {(member.adjWage ?? 0) + (member.adjReimb ?? 0) < 0 ? "−" : ""}{money(Math.abs((member.adjWage ?? 0) + (member.adjReimb ?? 0)))}
+                                          </span>
+                                        : "—"}
+                                </td>
+                            )}
                             <td>
                                 <span className={styles.payAmount}>
                                     {member.role === "WORKER" ? money(member.payForCycle) : 'N/A'}
@@ -339,12 +380,14 @@ export default function PayrollTable({ data, isLoading, startDate, endDate, onPa
                             </label>
                         ) : (
                             <p className={styles.modalBody}>
-                                This removes the paid record for every worker listed in this report.
+                                This unlocks the cycle for every worker listed in this report. Its snapshot is discarded and
+                                the report goes back to live values; any prior-period adjustments it paid go back to pending.
                             </p>
                         )}
 
                         {modal.mode === "mark" && (
                             <p className={styles.modalBody} style={{ marginTop: "0.75rem", fontSize: "0.8rem", color: "#6b7280" }}>
+                                {!allPaid && "Locks this cycle: the amounts become final, and any later change is paid as an adjustment in the next cycle. "}
                                 Applies to every worker currently listed (respects the Market and Active-only filters).
                                 {paidWorkers.length > 0 && !allPaid && ` ${paidWorkers.length} already-paid worker${paidWorkers.length === 1 ? "" : "s"} will get this time too.`}
                             </p>

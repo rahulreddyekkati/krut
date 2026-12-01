@@ -16,9 +16,11 @@ export function getLocalDateStrNative(date: Date, timeZone: string): string {
     return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
 }
 
-// brandAllocation is carried over from the row the pattern was read from, so a rolled-over
-// shift keeps its brand (falling back to the job's brand when that row had none).
-type RecurringPattern = { jobId: string; weekday: number; brandAllocation: string | null };
+// assignedById and brandAllocation are carried over from the row the pattern was read from,
+// so a rolled-over shift keeps its brand (falling back to the job's brand when that row had none).
+// assignedById is carried over from the row the pattern was read from, so a rolled-over
+// shift keeps the admin who set the pattern up (null for patterns older than that field).
+type RecurringPattern = { jobId: string; weekday: number; assignedById: string | null; brandAllocation: string | null };
 
 // Deactivated (or suspended) workers must not get shifts re-generated just because an
 // admin opened their assignments page.
@@ -64,10 +66,10 @@ async function createMissingRecurringAssignments(
         });
         const existingKeys = new Set(existing.filter(a => a.date).map(a => dayKey(a.jobId, new Date(a.date!))));
 
-        const missing: { jobId: string; date: Date; brandAllocation: string | null }[] = [];
-        for (const { jobId, weekday, brandAllocation } of patterns) {
+        const missing: { jobId: string; date: Date; assignedById: string | null; brandAllocation: string | null }[] = [];
+        for (const { jobId, weekday, assignedById, brandAllocation } of patterns) {
             for (const d of getDatesForWeekdays([weekday], rangeStart, rangeEnd)) {
-                if (!existingKeys.has(dayKey(jobId, d))) missing.push({ jobId, date: d, brandAllocation: brandAllocation ?? jobBrands.get(jobId) ?? null });
+                if (!existingKeys.has(dayKey(jobId, d))) missing.push({ jobId, date: d, assignedById, brandAllocation: brandAllocation ?? jobBrands.get(jobId) ?? null });
             }
         }
         console.log(`[ROLLOVER] ${missing.length} assignment(s) to create for workerId: ${workerId}`);
@@ -77,7 +79,7 @@ async function createMissingRecurringAssignments(
             await prisma.$transaction(async (tx) => {
                 for (const m of missing) {
                     await tx.jobAssignment.create({
-                        data: { workerId, jobId: m.jobId, date: m.date, isRecurring: true, brandAllocation: m.brandAllocation }
+                        data: { workerId, jobId: m.jobId, date: m.date, isRecurring: true, assignedById: m.assignedById, brandAllocation: m.brandAllocation }
                     });
                 }
             });
@@ -128,8 +130,7 @@ export async function ensureCurrentCycleAssignments(workerId: string): Promise<v
             date: { gte: prevCycle.start, lte: prevCycle.end },
             job: { date: null }
         },
-        // Newest first, so each pattern takes its brand from its latest week.
-        select: { jobId: true, date: true, brandAllocation: true },
+        select: { jobId: true, date: true, assignedById: true, brandAllocation: true },
         orderBy: { date: "desc" }
     });
     console.log(`[ROLLOVER] prevAssignments count: ${prevAssignments.length}`);
@@ -142,7 +143,7 @@ export async function ensureCurrentCycleAssignments(workerId: string): Promise<v
         const weekday = new Date(a.date).getUTCDay();
         const key = `${a.jobId}-${weekday}`;
         if (!patterns.has(key)) {
-            patterns.set(key, { jobId: a.jobId, weekday, brandAllocation: a.brandAllocation });
+            patterns.set(key, { jobId: a.jobId, weekday, assignedById: a.assignedById, brandAllocation: a.brandAllocation });
         }
     }
     console.log(`[ROLLOVER] unique patterns to roll over: ${patterns.size}`);
@@ -196,8 +197,7 @@ export async function ensureNextCyclePreview(workerId: string): Promise<void> {
             date: { gte: currentCycle.start, lte: currentCycle.end },
             job: { date: null }
         },
-        // Newest first, so each pattern takes its brand from its latest week.
-        select: { jobId: true, date: true, brandAllocation: true },
+        select: { jobId: true, date: true, assignedById: true, brandAllocation: true },
         orderBy: { date: "desc" }
     });
     console.log(`[ROLLOVER] currentAssignments count: ${currentAssignments.length}`);
@@ -209,7 +209,7 @@ export async function ensureNextCyclePreview(workerId: string): Promise<void> {
         const weekday = new Date(a.date).getUTCDay();
         const key = `${a.jobId}-${weekday}`;
         if (!patterns.has(key)) {
-            patterns.set(key, { jobId: a.jobId, weekday, brandAllocation: a.brandAllocation });
+            patterns.set(key, { jobId: a.jobId, weekday, assignedById: a.assignedById, brandAllocation: a.brandAllocation });
         }
     }
     console.log(`[ROLLOVER] unique patterns for next cycle preview: ${patterns.size}`);

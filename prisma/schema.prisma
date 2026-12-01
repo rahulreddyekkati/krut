@@ -180,7 +180,13 @@ model JobAssignment {
 
   clockIn   DateTime?
   clockOut  DateTime?
+  // Display cache only: whole minutes of break DEDUCTED from this shift (after the per-shift
+  // allowance), written by apps/web/src/lib/breaks.ts. Never read back into hours — the
+  // Break rows (and breakOverrideMinutes) are the source of truth.
   breakTimeMinutes Int @default(0)
+  // Admin-entered break deduction from a paper recap. When set it replaces the computed
+  // deduction entirely and is final (the allowance is not applied on top of it).
+  breakOverrideMinutes Float?
   workedHours      Float?
   status    String   @default("ASSIGNED") // ASSIGNED, IN_PROGRESS, RECAP_PENDING, COMPLETED, AVAILABLE
 
@@ -191,6 +197,14 @@ model JobAssignment {
   // AVAILABLE assignment via Open Shifts. Null means open to the whole
   // market (today's default behavior for organically-released shifts).
   requestedWorkerId String?
+
+  // The ADMIN / MARKET_MANAGER who put the current worker on this shift. Null when
+  // status=AVAILABLE (nobody is assigned), and for rows that predate this field.
+  // Never a worker's id: set only via assignerId() in apps/web/src/lib/assignedBy.ts,
+  // and copied (not re-derived) when the system clones an assignment — recurring
+  // rollover and clock-in materialization. Overwritten on reassignment; the previous
+  // value is kept in the SHIFT_REASSIGNED / SHIFT_RELEASED AuditLog row.
+  assignedById String?
 
   // Admin-overridable time bounds for this specific assignment
   // When set, these override job.startTimeStr / job.endTimeStr for this worker only
@@ -226,8 +240,8 @@ model JobAssignment {
   @@index([status])
 }
 
-// Records each break interval within a shift.
-// breakTimeMinutes on JobAssignment is the denormalized sum of all completed Break.durationMins.
+// Records each break interval within a shift — the source of truth for break deductions
+// (see apps/web/src/lib/breaks.ts). durationMins is the break's length as closed, informational.
 model Break {
   id           String        @id @default(cuid())
   assignment   JobAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
@@ -468,7 +482,7 @@ model AuditLog {
   id         String   @id @default(cuid())
   actor      User     @relation(fields: [actorId], references: [id])
   actorId    String
-  action     String   // SHIFT_TIME_EDIT, BREAK_MINUTES_OVERRIDE, RECAP_APPROVED, RECAP_REJECTED, RECAP_MANUAL_ENTRY
+  action     String   // SHIFT_TIME_EDIT, BREAK_MINUTES_OVERRIDE, RECAP_APPROVED, RECAP_REJECTED, RECAP_MANUAL_ENTRY, SHIFT_REASSIGNED, SHIFT_RELEASED
   entityType String   // JobAssignment, Recap, Break
   entityId   String
   oldValue   String?  // JSON serialized (SQLite has no Json type)
@@ -507,8 +521,10 @@ model PayRateHistory {
 // periodStart/periodEnd are canonical cycle bounds as YYYY-MM-DD strings (1st–15th
 // or 16th–last day; see isCanonicalCycle in apps/web/src/lib/cycles.ts). paidAt is the
 // admin-entered real instant the payment happened (may be in the past).
-// amountPaid/hoursPaid snapshot the report totals at marking time so later edits to
-// shifts or rates show up as a mismatch instead of silently sitting next to "Paid".
+// A row here LOCKS that worker's cycle: the report becomes the frozen snapshot in `lines`
+// plus the summary columns below, and any later change to a shift in the cycle is carried
+// into the worker's next open cycle as a prior-period adjustment (apps/web/src/lib/payrollLock.ts).
+// amountPaid/hoursPaid are the server-computed totals at lock time.
 model PayrollPayment {
   id          String   @id @default(cuid())
   // onDelete: Restrict — preserve payroll audit trail
@@ -520,14 +536,64 @@ model PayrollPayment {
   amountPaid  Float
   hoursPaid   Float
 
+  // When the admin turned the toggle on (paidAt can be backdated; this can't). Changes made
+  // after this instant are what count as "after the cycle was paid". Null on rows that
+  // predate the lock feature — createdAt stands in for them.
+  lockedAt    DateTime?
+
+  // Snapshot summary. Null on rows that predate the lock feature (no lines either until
+  // scripts/backfill-payroll-lines.ts runs).
+  currentWage   Float?  // worked hours × rate on each shift's date
+  currentBonus  Float?
+  currentReimb  Float?
+  adjWage       Float?  // prior-period wage + bonus adjustments carried into this cycle
+  adjReimb      Float?  // prior-period reimbursement adjustments carried into this cycle
+  adjHours      Float?
+  taxablePay    Float?
+
   // onDelete: SetNull — keep the payment record if the admin who marked it is deleted
   markedBy    User?    @relation("PayrollPaymentMarkedBy", fields: [markedById], references: [id], onDelete: SetNull)
   markedById  String?
+
+  lines       PayrollPaymentLine[]
 
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
   @@unique([workerId, periodStart, periodEnd])
+}
+
+// One frozen line of a locked pay cycle: either a shift as paid in its own cycle
+// (kind CURRENT) or a prior-period adjustment carried into this cycle (kind ADJUSTMENT,
+// all money fields are deltas). Summing every line for an assignmentId across all of a
+// worker's payments gives what has been paid for that shift so far — the baseline the next
+// adjustment is diffed against.
+model PayrollPaymentLine {
+  id                String   @id @default(cuid())
+  // onDelete: Cascade — unlocking a cycle discards its snapshot
+  payment           PayrollPayment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  paymentId         String
+  // Plain id, not a relation: the line must outlive a deleted shift so the deletion can be
+  // detected and deducted.
+  assignmentId      String
+  shiftDate         String   // YYYY-MM-DD
+  sourcePeriodStart String   // the cycle the shift belongs to
+  sourcePeriodEnd   String
+  kind              String   // CURRENT | ADJUSTMENT
+  adjType           String?  // RATE_CHANGE | LATE_RECAP | LATE_APPROVAL | MANUAL_SHIFT | CORRECTION
+  hours             Float
+  rate              Float    // CURRENT: rate paid. ADJUSTMENT: rate now in effect (newRate)
+  oldRate           Float?
+  wage              Float
+  bonus             Float
+  reimbursement     Float
+  reason            String?
+  changedAt         DateTime?
+
+  createdAt         DateTime @default(now())
+
+  @@index([paymentId])
+  @@index([assignmentId])
 }
 
 model Block {

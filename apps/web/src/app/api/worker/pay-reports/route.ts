@@ -111,6 +111,7 @@ export async function GET() {
                     include: {
                         job: { include: { store: { include: { market: true } } } },
                         recap: { omit: { receiptUrl: true } },
+                        breaks: { select: { startTime: true, endTime: true } },
                     },
                     orderBy: { date: "asc" },
                 });

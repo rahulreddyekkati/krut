@@ -3,7 +3,7 @@ import prisma from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
 import { getCurrentCycleDates } from "@/lib/cycles";
 import { buildRateResolver, getWorkerRate } from "@/lib/payRate";
-import { resolveReleasesStillOwned, sumReleaseHoursToSubtract } from "@/lib/payroll";
+import { rawWorkedHours, resolveReleasesStillOwned, sumReleaseHoursToSubtract } from "@/lib/payroll";
 
 // GET /api/users - List all users with counts
 export async function GET(request: NextRequest) {
@@ -59,7 +59,8 @@ export async function GET(request: NextRequest) {
                     },
                     include: {
                         job: true,
-                        recap: { omit: { receiptUrl: true } }
+                        recap: { omit: { receiptUrl: true } },
+                        breaks: { select: { startTime: true, endTime: true } }
                     } as any
                 }
             },
@@ -86,18 +87,8 @@ export async function GET(request: NextRequest) {
                     if (durationMins < 0) durationMins += 24 * 60;
                     assignedHours += durationMins / 60;
 
-                    let assignmentWorkedHours = 0;
-                    if (typeof assignment.workedHours === 'number') {
-                        assignmentWorkedHours = assignment.workedHours;
-                    } else if (assignment.clockIn && assignment.clockOut) {
-                        const cIn = new Date(assignment.clockIn);
-                        const cOut = new Date(assignment.clockOut);
-                        if (!isNaN(cIn.getTime()) && !isNaN(cOut.getTime())) {
-                            const breakMinutes = assignment.breakTimeMinutes || 0;
-                            const diffMins = (cOut.getTime() - cIn.getTime()) / 60000;
-                            assignmentWorkedHours = Math.max(0, (diffMins - breakMinutes) / 60);
-                        }
-                    }
+                    // Stored hours, else clock times minus the break rule (lib/breaks.ts).
+                    const assignmentWorkedHours = rawWorkedHours(assignment);
                     workedHours += assignmentWorkedHours;
                     // Price this shift at the rate in effect on its own date, not always
                     // today's current rate — see apps/web/src/lib/payRate.ts.

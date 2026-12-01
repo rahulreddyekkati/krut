@@ -27,8 +27,7 @@ export async function GET(request: NextRequest) {
     const stuck = await prisma.jobAssignment.findMany({
         where: { clockIn: { not: null }, clockOut: null },
         include: {
-            job: { select: { id: true, startTimeStr: true, endTimeStr: true, store: { select: { timezone: true } } } },
-            breaks: { where: { endTime: null } }
+            job: { select: { id: true, startTimeStr: true, endTimeStr: true, store: { select: { timezone: true } } } }
         }
     });
 

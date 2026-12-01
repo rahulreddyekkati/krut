@@ -3,6 +3,8 @@ import prisma from "@/lib/prisma";
 import { requireAuth } from "@/lib/auth";
 import { handleApiError, AppError } from "@/lib/apiError";
 import { sendPushToUser } from "@/lib/notifications";
+import { payrollNoticeForShift } from "@/lib/payrollLock";
+import { closeOpenBreaks, finalizeShiftHours } from "@/lib/breaks";
 
 export async function POST(
     request: NextRequest,
@@ -85,9 +87,15 @@ export async function POST(
                 const effectiveClockIn = newClockIn ?? assignment.clockIn;
                 const effectiveClockOut = newClockOut ?? assignment.clockOut;
                 if (effectiveClockIn && effectiveClockOut) {
-                    const breakMins = assignment.breakTimeMinutes ?? 0;
-                    const grossMins = (new Date(effectiveClockOut).getTime() - new Date(effectiveClockIn).getTime()) / 60000;
-                    clockUpdate.workedHours = parseFloat(Math.max(0, (grossMins - breakMins) / 60).toFixed(2));
+                    // Breaks are re-clamped to the corrected window (lib/breaks.ts).
+                    const { workedHours, breakTimeMinutes } = await finalizeShiftHours(tx, {
+                        id: assignment.id,
+                        clockIn: new Date(effectiveClockIn),
+                        clockOut: new Date(effectiveClockOut),
+                        breakOverrideMinutes: assignment.breakOverrideMinutes,
+                    });
+                    clockUpdate.workedHours = workedHours;
+                    clockUpdate.breakTimeMinutes = breakTimeMinutes;
                 }
             }
             await tx.jobAssignment.update({
@@ -136,7 +144,7 @@ export async function POST(
 
         sendPushToUser(workerPush.userId, workerPush.title, workerPush.message).catch(() => {});
 
-        return NextResponse.json({ success: true, message: "Recap approved" });
+        return NextResponse.json({ success: true, message: "Recap approved", payrollNotice: await payrollNoticeForShift(assignment?.workerId, assignment?.date) });
     } catch (error) {
         return handleApiError(error);
     }

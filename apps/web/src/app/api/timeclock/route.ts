@@ -5,7 +5,7 @@ import { handleApiError, AppError } from "@/lib/apiError";
 import { getLocalDayBoundsUTC, localShiftEndToUTC, toLocalDateStr, toUTCLocalDateStr, resolveStoreTimezone, storeToday } from "@/lib/timezone";
 import { toZonedTime } from "date-fns-tz";
 import { sendPushToUser } from "@/lib/notifications";
-import { jobBrandDefault } from "@/lib/brand";
+import { jobBrandDefault, isBrand, BRAND_LABELS } from "@/lib/brand";
 import { closeOpenBreaks, finalizeShiftHours } from "@/lib/breaks";
 
 export async function GET(request: NextRequest) {
@@ -168,10 +168,20 @@ export async function GET(request: NextRequest) {
         }
 
         if (activeAssignment && activeAssignment.job) {
+            // Shifts created without an explicit brand fall back to the job's brand.
+            const brand: string | null = activeAssignment.brandAllocation ?? (activeAssignment.job as any).brand ?? null;
+            // The app prints store.address as-is, so prefix the brand here ("Kruto · 123 Main St")
+            // to show it without an app release. No brand means the plain address.
+            const brandPrefix = brand === "BOTH" ? "Kruto & Muluk" : isBrand(brand) ? BRAND_LABELS[brand] : null;
+            const store = activeAssignment.job.store;
             activeAssignment = {
                 ...activeAssignment,
+                brandAllocation: brand,
                 job: {
                     ...activeAssignment.job,
+                    store: store && brandPrefix
+                        ? { ...store, address: store.address ? `${brandPrefix} · ${store.address}` : brandPrefix }
+                        : store,
                     startTimeStr: activeAssignment.customStartTimeStr ?? activeAssignment.job.startTimeStr,
                     endTimeStr:   activeAssignment.customEndTimeStr   ?? activeAssignment.job.endTimeStr,
                 }

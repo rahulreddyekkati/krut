@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
+import { assertNoPendingRecap } from "@/lib/recapBlock";
 import { requireAuth } from "@/lib/auth";
 import { handleApiError, AppError } from "@/lib/apiError";
 import { getLocalDayBoundsUTC, localShiftEndToUTC, toLocalDateStr, toUTCLocalDateStr, resolveStoreTimezone, storeToday } from "@/lib/timezone";
@@ -231,26 +232,7 @@ export async function POST(request: NextRequest) {
                 );
             }
 
-            // Block clock-in if worker has any unsubmitted recaps
-            const pendingRecap = await prisma.jobAssignment.findFirst({
-                where: {
-                    workerId: user.id,
-                    status: "RECAP_PENDING",
-                    id: { not: assignmentId },
-                    OR: [
-                        { recap: { is: null } },
-                        { recap: { status: "REJECTED" } }
-                    ]
-                },
-                include: { job: { include: { store: { select: { name: true } } } } }
-            });
-            if (pendingRecap) {
-                const storeName = pendingRecap.job?.store?.name || "a previous shift";
-                throw new AppError(
-                    `You have an unsubmitted recap for ${storeName}. Please complete it before clocking in to your next shift.`,
-                    403
-                );
-            }
+            await assertNoPendingRecap(user.id, assignmentId);
 
             // Reject clock-in if outside shift window
             const { toZonedTime } = await import("date-fns-tz");

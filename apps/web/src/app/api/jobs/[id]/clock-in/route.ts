@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
+import { assertNoPendingRecap } from "@/lib/recapBlock";
 import { requireAuth } from "@/lib/auth";
 import { handleApiError, AppError } from "@/lib/apiError";
 import { resolveTimezone, localTimeToUTC, toLocalDateStr } from "@/lib/timezone";
@@ -66,6 +67,8 @@ export async function POST(
         if (!assignment) {
             throw new AppError("Not assigned to this job", 403);
         }
+
+        await assertNoPendingRecap(user.id, assignment.id);
 
         const store = assignment.job.store;
 
